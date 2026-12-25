@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Each run has its own version. For a new minor version, change the prefix here;
+  # a pushed vX.Y.Z tag is released as X.Y.Z.
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.{0}', github.run_number) }}
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -68,7 +73,10 @@ jobs:
           ext=""
           if [ "${{ matrix.goos }}" = "windows" ]; then ext=".exe"; fi
           CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
-            go build -trimpath -o "lmsaml${ext}" ./cmd/lmsaml
+            go build -trimpath -ldflags "-X main.lmsamlVersion=${VERSION#v}" -o "lmsaml${ext}" ./cmd/lmsaml
+          if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${{ matrix.goos }}/${{ matrix.goarch }}" ]; then
+            test "$("./lmsaml${ext}" --version | tr -d '\r')" = "lmsaml ${VERSION#v}"
+          fi
           cp "lmsaml${ext}" "dist/${{ matrix.target }}"
 
       - name: Run Go unit tests
@@ -110,7 +118,7 @@ jobs:
 
   publish:
     name: publish release
-    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -138,11 +146,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="0.1.0"
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_REF" == "refs/heads/main" ]] || [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "main" ]]; then
-            TAG="v${VERSION}"
-          fi
+          TAG="$VERSION"
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Uploading assets to existing release $TAG..."
@@ -150,7 +154,7 @@ jobs:
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --latest --prerelease=false
           else
             echo "Creating new release $TAG..."
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --latest --title "lmsaml ${TAG#v}" --generate-notes dist/*
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "lmsaml ${TAG#v}" --generate-notes dist/*
           fi
 
       - name: Verify release with lmscript

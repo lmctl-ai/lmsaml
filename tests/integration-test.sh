@@ -230,7 +230,7 @@ echo "=========================================================="
 
 echo -n "Test 6.1: lmsaml --version... "
 VER=$("$SERVER_BIN" --version)
-echo "$VER" | grep -q "lmsaml 0.1.0" || { echo "FAIL ($VER)"; exit 1; }
+echo "$VER" | grep -qE "^lmsaml ([0-9]+\.[0-9]+\.[0-9]+|dev)$" || { echo "FAIL ($VER)"; exit 1; }
 echo "OK ($VER)"
 
 echo -n "Test 6.2: lmsaml --lmcode-schema --json... "

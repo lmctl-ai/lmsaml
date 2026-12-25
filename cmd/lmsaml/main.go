@@ -39,7 +39,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const lmsamlVersion = "0.1.0"
+// lmsamlVersion is set by CI with -ldflags "-X main.lmsamlVersion=...".
+var lmsamlVersion = "dev"
 
 //go:embed lmsaml.dsl.json
 var embeddedSchemaBytes []byte
