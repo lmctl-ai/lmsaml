@@ -43,7 +43,7 @@ jobs:
             goos: darwin
             goarch: arm64
             target: lmsaml-macos-arm64
-          - os: macos-15-intel
+          - os: ubuntu-24.04
             name: macos-x64
             goos: darwin
             goarch: amd64
@@ -89,13 +89,13 @@ jobs:
           fi
 
       - name: Setup Node and lmctl (POSIX)
-        if: runner.os != 'Windows' && matrix.name != 'macos-arm64'
+        if: runner.os != 'Windows' && matrix.goos != 'darwin'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Install lmctl / lmscript and lmconn (POSIX)
-        if: runner.os != 'Windows' && matrix.name != 'macos-arm64'
+        if: runner.os != 'Windows' && matrix.goos != 'darwin'
         run: |
           npm install -g @lmctl-ai/lmctl@staging || true
           git clone --depth 1 https://github.com/lmctl-ai/lmconn.git ../lmconn || true
@@ -104,7 +104,7 @@ jobs:
           fi
 
       - name: Run Integration Tests (POSIX)
-        if: runner.os != 'Windows' && matrix.name != 'macos-arm64'
+        if: runner.os != 'Windows' && matrix.goos != 'darwin'
         run: |
           chmod +x ./tests/integration-test.sh
           ./tests/integration-test.sh
