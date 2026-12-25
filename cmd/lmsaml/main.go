@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/subtle"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	_ "embed"
@@ -13,6 +14,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"math/big"
 	"net"
@@ -99,7 +101,29 @@ func generateSelfSignedCert(cn string) (*rsa.PrivateKey, *x509.Certificate, erro
 	return priv, cert, nil
 }
 
+// initiateForm has no action, so it posts to the URL it was served from.
+var initiateForm = template.Must(template.New("initiate").Parse(`<!DOCTYPE html>
+<html><head><title>Log in</title></head><body>{{if .}}<p>Invalid username or password</p>{{end}}<form method="post"><input type="text" name="user" placeholder="user"><input type="password" name="password" placeholder="password"><input type="submit" value="Log In"></form></body></html>`))
+
+// loadKeyPair reads a PEM RSA private key and its certificate, so that the IdP
+// keeps the identity that service providers have already imported.
+func loadKeyPair(keyFile, certFile string) (*rsa.PrivateKey, *x509.Certificate, error) {
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("IdP key pair: %w", err)
+	}
+	key, ok := pair.PrivateKey.(*rsa.PrivateKey)
+	if !ok {
+		return nil, nil, errors.New("IdP key pair: an RSA key is required")
+	}
+	return key, pair.Leaf, nil
+}
+
 func NewSamlEngine(host string, port, restPort int, entityID, adminUser, adminPassword string, requireAuth bool) (*SamlEngine, error) {
+	return newSamlEngine(host, port, restPort, entityID, adminUser, adminPassword, requireAuth, "", "")
+}
+
+func newSamlEngine(host string, port, restPort int, entityID, adminUser, adminPassword string, requireAuth bool, idpKeyFile, idpCertFile string) (*SamlEngine, error) {
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -128,7 +152,16 @@ func NewSamlEngine(host string, port, restPort int, entityID, adminUser, adminPa
 	spURL := *baseURL
 	spURL.Path = "/sp"
 
-	idpKey, idpCert, err := generateSelfSignedCert("lmsaml-idp.example.com")
+	if (idpKeyFile == "") != (idpCertFile == "") {
+		return nil, errors.New("--idp-key and --idp-cert must be given together")
+	}
+	var idpKey *rsa.PrivateKey
+	var idpCert *x509.Certificate
+	if idpKeyFile != "" {
+		idpKey, idpCert, err = loadKeyPair(idpKeyFile, idpCertFile)
+	} else {
+		idpKey, idpCert, err = generateSelfSignedCert("lmsaml-idp.example.com")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +198,12 @@ func NewSamlEngine(host string, port, restPort int, entityID, adminUser, adminPa
 		return nil, err
 	}
 
+	if idpKeyFile != "" {
+		// Service providers keep a copy of the metadata of a lasting identity:
+		// it is valid for as long as the certificate, not for the default 48h.
+		validity := time.Until(idpCert.NotAfter)
+		idpServer.IDP.ValidDuration = &validity
+	}
 	idpMetadata := idpServer.IDP.Metadata()
 	spMiddleware, err := samlsp.New(samlsp.Options{
 		URL:         spURL,
@@ -276,7 +315,14 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func (e *SamlEngine) IDPMetadataXML() (string, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	buf, err := xml.MarshalIndent(e.IDPServer.IDP.Metadata(), "", "  ")
+	metadata := e.IDPServer.IDP.Metadata()
+	for i := range metadata.IDPSSODescriptors {
+		// Optional, but OpenAM-based service providers fail when it is missing.
+		if d := &metadata.IDPSSODescriptors[i]; d.WantAuthnRequestsSigned == nil {
+			d.WantAuthnRequestsSigned = new(bool)
+		}
+	}
+	buf, err := xml.MarshalIndent(metadata, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -773,7 +819,15 @@ func (e *SamlEngine) initRoutes() {
 
 	// SAML 2.0 IdP endpoints (both root and /idp/* paths)
 	serveIDPMetadata := func(w http.ResponseWriter, r *http.Request) {
-		e.IDPServer.IDP.ServeMetadata(w, r)
+		body, err := e.IDPMetadataXML()
+		if err != nil {
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		// Some service providers refuse metadata without a Content-Length.
+		w.Header().Set("Content-Type", "application/samlmetadata+xml")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = io.WriteString(w, body)
 	}
 	mux.HandleFunc("GET /metadata", serveIDPMetadata)
 	mux.HandleFunc("GET /idp/metadata", serveIDPMetadata)
@@ -783,6 +837,26 @@ func (e *SamlEngine) initRoutes() {
 	}
 	mux.HandleFunc("/sso", serveSSO)
 	mux.HandleFunc("/idp/sso", serveSSO)
+
+	// IdP-initiated SSO: /idp/initiate?sp=<SP entity ID>&RelayState=<optional>
+	// The form posts back here, because /login would only create a session and
+	// forget which service provider the user is going to.
+	mux.HandleFunc("/idp/initiate", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if r.Method != http.MethodPost || !e.AuthenticateUser(r.PostForm.Get("user"), r.PostForm.Get("password")) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			_ = initiateForm.Execute(w, r.Method == http.MethodPost)
+			return
+		}
+		q := r.URL.Query()
+		e.IDPServer.IDP.ServeIDPInitiated(w, r, q.Get("sp"), q.Get("RelayState"))
+	})
 
 	serveSLO := func(w http.ResponseWriter, r *http.Request) {
 		e.IDPServer.IDP.ServeSLO(w, r)
@@ -1529,7 +1603,9 @@ func printUsage() {
 	fmt.Println("  --host <addr>              Listen address (default: 127.0.0.1)")
 	fmt.Println("  --entity-id <url>          IdP base/entity URL")
 	fmt.Println("  --admin-user <name>        Initial admin username (default: admin)")
-	fmt.Println("  --admin-password <pw>      Initial admin password (default: admin)")
+	fmt.Println("  --admin-password <pw>      Initial admin password (default: $LMSAML_ADMIN_PASSWORD or admin)")
+	fmt.Println("  --idp-key <file>           PEM RSA signing key; keeps the IdP identity across restarts")
+	fmt.Println("  --idp-cert <file>          PEM certificate of --idp-key")
 	fmt.Println("  --require-auth             Require HTTP Basic/Bearer auth on REST admin endpoints")
 	fmt.Println("  --version, -v              Print version")
 	fmt.Println("  --lmcode-schema [--json]   Print embedded lmcode schema")
@@ -1552,6 +1628,10 @@ func main() {
 	entityID := ""
 	adminUser := "admin"
 	adminPassword := "admin"
+	if v := os.Getenv("LMSAML_ADMIN_PASSWORD"); v != "" {
+		adminPassword = v
+	}
+	idpKeyFile, idpCertFile := "", ""
 	requireAuth := false
 	dryRun := false
 	var lmcodeFiles []string
@@ -1624,6 +1704,17 @@ func main() {
 				i++
 				adminPassword = args[i]
 			}
+		case "--idp-key", "--idp-cert":
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "%s requires a file\n", arg)
+				os.Exit(2)
+			}
+			i++
+			if arg == "--idp-key" {
+				idpKeyFile = args[i]
+			} else {
+				idpCertFile = args[i]
+			}
 		case "--require-auth":
 			requireAuth = true
 		default:
@@ -1637,6 +1728,10 @@ func main() {
 				entityID = strings.TrimPrefix(arg, "--entity-id=")
 			} else if strings.HasPrefix(arg, "--admin-user=") {
 				adminUser = strings.TrimPrefix(arg, "--admin-user=")
+			} else if strings.HasPrefix(arg, "--idp-key=") {
+				idpKeyFile = strings.TrimPrefix(arg, "--idp-key=")
+			} else if strings.HasPrefix(arg, "--idp-cert=") {
+				idpCertFile = strings.TrimPrefix(arg, "--idp-cert=")
 			} else if strings.HasPrefix(arg, "--admin-password=") {
 				adminPassword = strings.TrimPrefix(arg, "--admin-password=")
 			}
@@ -1647,7 +1742,7 @@ func main() {
 		os.Exit(runLmcodeFiles(lmcodeFiles, dryRun))
 	}
 
-	eng, err := NewSamlEngine(host, port, restPort, entityID, adminUser, adminPassword, requireAuth)
+	eng, err := newSamlEngine(host, port, restPort, entityID, adminUser, adminPassword, requireAuth, idpKeyFile, idpCertFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lmsaml init failed: %v\n", err)
 		os.Exit(1)

@@ -18,6 +18,9 @@
      - `POST /sp/acs`: Built-in SP Assertion Consumer Service (ACS)
      - `GET /sp/hello`: Protected SP resource triggering SP-initiated `<samlp:AuthnRequest>` redirect to `/idp/sso`
 
+   - `GET|POST /idp/initiate?sp=<SP entity ID>&RelayState=<optional>`: IdP-initiated SSO
+   - `--idp-key FILE --idp-cert FILE` (PEM, RSA) keeps the same signing identity across restarts, so service providers need not re-import the metadata
+
 2. **Integrated HTTP REST API**:
    - `GET /` and `GET /ping`: Health check (`{"ok":true,"result":"PONG","service":"lmsaml"}`)
    - `GET /users`, `PUT /users/{id}`, `GET /users/{id}`, `DELETE /users/{id}`: JSON user directory CRUD
